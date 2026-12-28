@@ -1,0 +1,114 @@
+name: Promote verified release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci-run:
+        description: Successful trusted main CI run ID
+        required: true
+        type: string
+      source-sha:
+        description: Full main commit SHA for that run
+        required: true
+        type: string
+      target:
+        description: Stop after dev or request prod approval after successful dev smoke
+        required: true
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+permissions: {}
+
+concurrency:
+  group: movie-api-release-promotion
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    name: Verify the selected main release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.select.outputs.artifact-id }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: select
+        name: Require successful CI for the exact trusted source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ inputs.ci-run }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        shell: bash
+        run: |
+          [[ "$CI_RUN" =~ ^[0-9]+$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN")
+          jq -e --arg sha "$SOURCE_SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.event == "push" and .head_branch == "main" and .head_sha == $sha and
+             .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml" and
+             .status == "completed" and .conclusion == "success"' <<< "$run" > /dev/null
+          attempt=$(jq -er '.run_attempt | numbers' <<< "$run")
+          artifact="release-$SOURCE_SHA-$attempt"
+          id=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN/artifacts?per_page=100" |
+            jq -er --arg name "$artifact" '[.[].artifacts[] | select(.name == $name and .expired == false)] |
+              if length == 1 then .[0].id | numbers else error("Missing or ambiguous release artifact") end')
+          printf 'artifact-id=%s\n' "$id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci-run }}
+          artifact-ids: ${{ steps.select.outputs.artifact-id }}
+          path: candidate
+          digest-mismatch: error
+      - id: check
+        name: Verify provenance and package content
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        shell: bash
+        run: |
+          gh --version | python3 -c 'import re,sys; v=re.search(r"gh version (\d+)\.(\d+)", sys.stdin.read()); sys.exit(not v or tuple(map(int,v.groups())) < (2,97))'
+          gh attestation verify candidate/release.zip --repo "$GITHUB_REPOSITORY" \
+            --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" \
+            --source-ref refs/heads/main --source-digest "$SOURCE_SHA" --deny-self-hosted-runners
+          digest=$(python3 scripts/release/package.py verify candidate/release.zip verified \
+            --commit "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Verified source `%s`; package `sha256:%s`.\n' "$SOURCE_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  dev:
+    needs: verify
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_promotion-stage.yml
+    with:
+      stage: dev
+      ci-run: ${{ inputs.ci-run }}
+      source-sha: ${{ inputs.source-sha }}
+      artifact-id: ${{ needs.verify.outputs.artifact-id }}
+      digest: ${{ needs.verify.outputs.digest }}
+
+  prod:
+    if: inputs.target == 'prod'
+    needs: [verify, dev]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_promotion-stage.yml
+    with:
+      stage: prod
+      ci-run: ${{ inputs.ci-run }}
+      source-sha: ${{ inputs.source-sha }}
+      artifact-id: ${{ needs.verify.outputs.artifact-id }}
+      digest: ${{ needs.verify.outputs.digest }}

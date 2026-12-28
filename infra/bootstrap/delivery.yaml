@@ -1,0 +1,266 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Stage-scoped Movies API release bucket, GitHub OIDC roles and CloudFormation execution role
+
+Parameters:
+  Stage:
+    Type: String
+    AllowedValues: [dev, prod]
+  GitHubRepository:
+    Type: String
+    Description: Case-sensitive GitHub owner/repository as used in the OIDC subject.
+    AllowedPattern: '[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
+  ReleaseBucketName:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,61}[a-z0-9]'
+    Description: Unique S3 bucket name without dots; do not share stages.
+
+Conditions:
+  IsProduction: !Equals [!Ref Stage, prod]
+
+Resources:
+  ReleaseBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref ReleaseBucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  ReleaseBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref ReleaseBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt ReleaseBucket.Arn, !Sub '${ReleaseBucket.Arn}/*']
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: RequireWriteOnceUploads
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${ReleaseBucket.Arn}/releases/*'
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: '*'
+
+  PlannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'movie-api-v2-${Stage}-plan'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:environment:${Stage}-plan'
+      Policies:
+        - PolicyName: PlanOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub '${ReleaseBucket.Arn}/releases/*'
+              - Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/movie-api-v2-${Stage}/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/release-${Stage}-*/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31'
+                Condition:
+                  StringEquals:
+                    cloudformation:RoleArn: !GetAtt CloudFormationRole.Arn
+                  StringLike:
+                    cloudformation:TemplateUrl: !Sub 'https://${ReleaseBucket}.s3.${AWS::Region}.${AWS::URLSuffix}/releases/*'
+                    cloudformation:ChangeSetName: !Sub 'release-${Stage}-*'
+              - Effect: Allow
+                Action: [cloudformation:DescribeChangeSet, cloudformation:DescribeStacks,
+                         cloudformation:TagResource, cloudformation:UntagResource]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/movie-api-v2-${Stage}/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/release-${Stage}-*/*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+  ExecutorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'movie-api-v2-${Stage}-execute'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:environment:${Stage}'
+      Policies:
+        - PolicyName: ExecuteAndObserve
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [cloudformation:DescribeChangeSet, cloudformation:DescribeStacks,
+                         cloudformation:TagResource, cloudformation:UntagResource]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/movie-api-v2-${Stage}/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/release-${Stage}-*/*'
+              - Effect: Allow
+                Action: cloudformation:ExecuteChangeSet
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/movie-api-v2-${Stage}/*'
+                Condition:
+                  StringLike:
+                    cloudformation:ChangeSetName:
+                      - !Sub 'release-${Stage}-*'
+                      - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/release-${Stage}-*/*'
+              - Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: '*'
+
+  SmokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'movie-api-v2-${Stage}-smoke'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:environment:${Stage}-smoke'
+
+  CloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'movie-api-v2-${Stage}-cloudformation'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ManageAppResources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub '${ReleaseBucket.Arn}/releases/*'
+              - Effect: Allow
+                Action: [iam:CreateRole, iam:GetRole, iam:DeleteRole, iam:UpdateRole, iam:UpdateAssumeRolePolicy,
+                         iam:PutRolePolicy, iam:GetRolePolicy, iam:DeleteRolePolicy, iam:ListRolePolicies,
+                         iam:ListAttachedRolePolicies, iam:TagRole, iam:UntagRole]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/movie-api-v2-${Stage}-*-runtime'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/movie-api-v2-${Stage}-*-runtime'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Effect: Allow
+                Action: [iam:CreatePolicy, iam:DeletePolicy, iam:GetPolicy, iam:GetPolicyVersion,
+                         iam:CreatePolicyVersion, iam:DeletePolicyVersion, iam:ListPolicyVersions,
+                         iam:ListEntitiesForPolicy, iam:SetDefaultPolicyVersion, iam:TagPolicy, iam:UntagPolicy]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/movie-api-v2-${Stage}-*-invoke'
+              - Effect: Allow
+                Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
+                Resource: !GetAtt SmokeRole.Arn
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN:
+                      - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/movie-api-v2-${Stage}-health-invoke'
+                      - !If
+                        - IsProduction
+                        - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/movie-api-v2-${Stage}-reader-invoke'
+                        - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/movie-api-v2-${Stage}-writer-invoke'
+              - Effect: Allow
+                Action: [lambda:CreateFunction, lambda:GetFunction, lambda:GetFunctionConfiguration,
+                         lambda:UpdateFunctionConfiguration, lambda:UpdateFunctionCode, lambda:DeleteFunction,
+                         lambda:GetPolicy, lambda:AddPermission, lambda:RemovePermission, lambda:PutFunctionConcurrency,
+                         lambda:GetFunctionConcurrency, lambda:DeleteFunctionConcurrency, lambda:ListTags,
+                         lambda:TagResource, lambda:UntagResource]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:movie-api-v2-${Stage}-*'
+              - Effect: Allow
+                Action: [dynamodb:CreateTable, dynamodb:DescribeTable, dynamodb:UpdateTable, dynamodb:DeleteTable,
+                         dynamodb:DescribeTimeToLive, dynamodb:DescribeContinuousBackups, dynamodb:UpdateContinuousBackups,
+                         dynamodb:ListTagsOfResource, dynamodb:TagResource, dynamodb:UntagResource]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/movie-api-v2-${Stage}-movies'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DeleteRetentionPolicy,
+                         logs:ListTagsForResource, logs:TagResource, logs:UntagResource, logs:TagLogGroup,
+                         logs:UntagLogGroup, logs:ListTagsLogGroup, logs:PutMetricFilter,
+                         logs:DescribeMetricFilters, logs:DeleteMetricFilter]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/movie-api-v2-${Stage}-*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/movie-api-v2-${Stage}-access*'
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricAlarm, cloudwatch:DescribeAlarms, cloudwatch:DeleteAlarms,
+                         cloudwatch:ListTagsForResource, cloudwatch:TagResource, cloudwatch:UntagResource]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:movie-api-v2-${Stage}-*'
+              - Effect: Allow
+                Action: [cloudwatch:PutDashboard, cloudwatch:GetDashboard, cloudwatch:DeleteDashboards,
+                         cloudwatch:TagResource, cloudwatch:UntagResource, cloudwatch:ListTagsForResource]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/movie-api-v2-${Stage}-operations'
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis'
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/*'
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*'
+
+Outputs:
+  ReleaseBucket:
+    Value: !Ref ReleaseBucket
+  PlannerRoleArn:
+    Value: !GetAtt PlannerRole.Arn
+  ExecutorRoleArn:
+    Value: !GetAtt ExecutorRole.Arn
+  SmokeRoleArn:
+    Value: !GetAtt SmokeRole.Arn
+  CloudFormationRoleArn:
+    Value: !GetAtt CloudFormationRole.Arn

@@ -1,0 +1,15 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Shared GitHub Actions OIDC provider (one per commercial AWS account)
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+Outputs:
+  ProviderArn:
+    Value: !Ref GitHubProvider

@@ -1,1 +1,0 @@
-﻿{"movieId":"DieHard7","title":"Die Hard 7","year":2035,"category":"Action","budget":"Unlimited","boxOffice":"N/A"}

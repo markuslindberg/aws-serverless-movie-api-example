@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="create-title create-desc">
+  <title id="create-title">Create a movie atomically</title>
+  <desc id="create-desc">POST validates the input, resolves or allocates references, and submits one transaction. Success returns 201, Location and ETag. A competing normalized genre name can produce a 409 and no partial commit.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="create-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#create-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#create-arrow)"/>
+  <path class="link rejection" d="M139 106 L139 147" marker-end="url(#create-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#create-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">POST /movies</text>
+    <text class="note" x="13" y="61">Validate JSON and links</text>
+    <text class="note" x="13" y="77">Resolve IDs, names and refs</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">DynamoDB transaction</text>
+    <text class="note" x="13" y="61">Condition new root and name</text>
+    <text class="note" x="13" y="77">Write root, refs and summaries</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">201 Created</text>
+    <text class="note" x="13" y="61">Persisted details</text>
+    <text class="note" x="13" y="77">Location and ETag</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Invalid input</text>
+    <text class="note" x="13" y="61">Reject before writing</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">409 Conflict</text>
+    <text class="note" x="13" y="61">E.g. competing genre name</text>
+    <text class="note" x="13" y="77">No partial write</text>
+  </g>
+</svg>

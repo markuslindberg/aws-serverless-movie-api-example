@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 5 * * 2'
+
+permissions: {}
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  SAM_CLI_TELEMETRY: '0'
+
+jobs:
+  validate:
+    if: github.event_name != 'schedule'
+    name: Build, test and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          cache: false
+      - name: Install checked tooling
+        run: |
+          python3.12 -m venv .ci/venv
+          .ci/venv/bin/pip install --require-hashes -r scripts/ci/requirements.txt
+          printf '%s\n' "$PWD/.ci/venv/bin" >> "$GITHUB_PATH"
+          for tool in actionlint sam syft; do bash scripts/ci/install-tools.sh "$tool"; done
+      - name: Check GitHub Actions and documentation links
+        run: |
+          actionlint
+          python3 scripts/ci/gates.py repository
+          python3 docs/diagrams/render.py --check
+      - name: Locked restore and NuGet advisories
+        run: |
+          git ls-files --error-unmatch src/MovieApi/packages.lock.json test/MovieApi.Tests/packages.lock.json
+          dotnet restore MovieApi.sln --locked-mode \
+            -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=high \
+            '-warnaserror:NU1900;NU1903;NU1904;NU1905'
+      - name: Format and build
+        run: |
+          dotnet format MovieApi.sln --no-restore --verify-no-changes
+          dotnet build MovieApi.sln -c Release --no-restore
+      - name: Unit, contract and disposable DynamoDB integration tests
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          docker info --format '{{.ServerVersion}}'
+          dotnet test MovieApi.sln -c Release --no-build --no-restore \
+            --filter 'Workload!=Benchmark' --logger 'trx;LogFileName=tests.trx' \
+            --collect 'XPlat Code Coverage' --results-directory "$PWD/.ci/results"
+      - name: Record test and coverage evidence
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/coverage.py .ci/results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-results-${{ github.run_attempt }}
+          path: .ci/results/
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Validate SAM, bootstrap, and OpenAPI
+        run: |
+          sam validate --lint --template-file infra/template.yaml
+          for template in infra/bootstrap/*.yaml; do sam validate --lint --template-file "$template"; done
+          python3 -m unittest discover -s infra/tests
+          python3 -m unittest discover -s scripts/tests
+          python3 infra/export-openapi.py --output .ci/openapi.yaml
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: 'true'
+      - name: Build and verify the Lambda package
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: 'true'
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          python3 scripts/release/package.py prepare infra/template.yaml .ci/build-template.json
+          make -C .ci/source publish
+          sam build --template-file .ci/build-template.json --build-dir .ci/sam --no-cached
+          python3 scripts/release/package.py build .ci/sam/template.yaml .ci/openapi.yaml .ci/release.zip \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+          python3 scripts/release/package.py verify .ci/release.zip .ci/verified \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+          sam validate --lint --template-file .ci/verified/template.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: unpromoted-${{ github.run_attempt }}
+          path: .ci/release.zip
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          warn-only: false
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [csharp, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+          tools: linked
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          output: .ci/sarif
+          upload: always
+      - name: Block on findings and missing or failed analysis
+        run: python3 scripts/ci/gates.py sarif .ci/sarif
+
+  inventory:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validate, codeql]
+    name: Submit NuGet dependency inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Submit locked direct and transitive dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p .ci
+          python3 scripts/ci/gates.py dependencies > .ci/dependency-snapshot.json
+          gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" \
+            --input .ci/dependency-snapshot.json --silent
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Attest the release candidate
+    needs: [validate, codeql, inventory]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unpromoted-${{ github.run_attempt }}
+          path: candidate
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: candidate/release.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: candidate/release.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+      - name: Record candidate digest
+        shell: bash
+        run: |
+          printf 'Main commit `%s`, CI run `%s`, attempt `%s`.\n\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Package: `%s`\n' "$(sha256sum candidate/release.zip)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,142 @@
+name: Plan, approve and verify one stage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: string
+      ci-run:
+        required: true
+        type: string
+      source-sha:
+        required: true
+        type: string
+      artifact-id:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.stage == 'dev' || inputs.stage == 'prod')
+    name: Prepare ${{ inputs.stage }} change set (no execute)
+    environment: ${{ format('{0}-plan', inputs.stage) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      change-id: ${{ steps.plan.outputs.change_id }}
+      kind: ${{ steps.plan.outputs.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci-run }}
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: candidate
+          digest-mismatch: error
+      - name: Require the reviewed bytes
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          RELEASE_DIGEST: ${{ inputs.digest }}
+        shell: bash
+        run: |
+          [[ $(python3 scripts/release/package.py verify candidate/release.zip verified \
+            --commit "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY") == "$RELEASE_DIGEST" ]]
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/movie-api-v2-${{ inputs.stage }}-plan
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          unset-current-credentials: true
+          role-session-name: movie-plan-${{ github.run_id }}
+      - id: plan
+        name: Upload immutable bytes and create the change set
+        env:
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          RELEASE_BUCKET: ${{ vars.RELEASE_BUCKET }}
+          STAGE: ${{ inputs.stage }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          RELEASE_DIGEST: ${{ inputs.digest }}
+        shell: bash
+        run: |
+          mkdir -p .ci
+          python3 scripts/release/deploy.py plan "$STAGE" "$SOURCE_SHA" "$RELEASE_DIGEST" verified candidate/release.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-set-${{ inputs.stage }}-${{ github.run_attempt }}
+          path: .ci/change-set.json
+          include-hidden-files: true
+          if-no-files-found: error
+
+  apply:
+    needs: plan
+    name: Execute reviewed ${{ inputs.stage }} change set
+    environment: ${{ inputs.stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      api-endpoint: ${{ steps.apply.outputs.api_endpoint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/movie-api-v2-${{ inputs.stage }}-execute
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          unset-current-credentials: true
+          role-session-name: movie-apply-${{ github.run_id }}
+          role-duration-seconds: 3600
+      - id: apply
+        env:
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          STAGE: ${{ inputs.stage }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          RELEASE_DIGEST: ${{ inputs.digest }}
+          CHANGE_ID: ${{ needs.plan.outputs.change-id }}
+          KIND: ${{ needs.plan.outputs.kind }}
+        shell: bash
+        run: python3 scripts/release/deploy.py apply "$STAGE" "$SOURCE_SHA" "$RELEASE_DIGEST" "$CHANGE_ID" "$KIND"
+
+  smoke:
+    needs: apply
+    name: Signed ${{ inputs.stage }} smoke
+    environment: ${{ format('{0}-smoke', inputs.stage) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/movie-api-v2-${{ inputs.stage }}-smoke
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          unset-current-credentials: true
+          role-session-name: movie-smoke-${{ github.run_id }}
+      - name: Verify deployed HTTP behavior
+        env:
+          STAGE: ${{ inputs.stage }}
+          API_ENDPOINT: ${{ needs.apply.outputs.api-endpoint }}
+        shell: bash
+        run: python3 scripts/smoke/api.py "$STAGE" "$API_ENDPOINT" "$AWS_REGION"

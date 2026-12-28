@@ -1,1 +1,0 @@
-﻿{"movieId":"DieHard","title":"Die Hard","year":1988,"category":"Action","budget":"25-35MM","boxOffice":"140MM"}

@@ -1,0 +1,735 @@
+<!doctype html>
+<!-- Generated from diagrams/diagrams.json by diagrams/render.py. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Movies API · Offline architecture tour</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ink: #132d41;
+      --paper: #f3f7fa;
+      --surface: #fff;
+      --muted: #3e566b;
+      --line: #c4d2de;
+      --link: #075d90;
+      --banner: #132d41;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #edf4fa;
+        --paper: #101c27;
+        --surface: #172a39;
+        --muted: #b9ccdb;
+        --line: #42586b;
+        --link: #a7dbff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.6 system-ui, sans-serif;
+    }
+    .wrap { max-width: 62rem; margin-inline: auto; padding-inline: 1rem; }
+    header { background: var(--banner); color: #f4f9ff; padding: 2rem 0; }
+    header p { margin: .25rem 0; }
+    h1 { font-size: clamp(2rem, 5vw, 3.25rem); line-height: 1.12; margin: .3rem 0; }
+    h2 { font-size: 1.45rem; line-height: 1.2; margin-top: 0; }
+    .eyebrow {
+      font-size: .82rem;
+      font-weight: 750;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    a { color: var(--link); text-underline-offset: .17em; }
+    a:focus-visible { outline: .18rem solid currentColor; outline-offset: .22rem; }
+    nav { padding-top: 1.5rem; }
+    nav ol { display: flex; flex-wrap: wrap; gap: .55rem 1.8rem; padding-left: 1.4rem; }
+    section {
+      padding: clamp(1rem, 3vw, 2rem);
+      margin-block: 1.2rem;
+      border: 1px solid var(--line);
+      border-radius: .75rem;
+      background: var(--surface);
+    }
+    section:target { outline: .18rem solid var(--link); outline-offset: .14rem; }
+    figure { margin: 1.25rem 0; }
+    svg { display: block; width: 100%; height: auto; border-radius: .45rem; }
+    figcaption { margin-top: .75rem; color: var(--muted); }
+    .section-links { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; }
+    footer { padding-bottom: 2rem; color: var(--muted); }
+    .skip { position: absolute; transform: translateY(-200%); }
+    .skip:focus {
+      transform: none;
+      padding: .5rem;
+      background: var(--surface);
+    }
+    @media print {
+      header { background: white; color: black; }
+      nav, .section-links { display: none; }
+      section, figure { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to tour content</a>
+  <header>
+    <div class="wrap">
+      <p class="eyebrow">AWS serverless learning example</p>
+      <h1>Movies API architecture tour</h1>
+      <p>Follow a signed request through API Gateway and .NET Lambda, learn how
+      DynamoDB writes and pages movie data, and trace the release gates.</p>
+    </div>
+  </header>
+  <div class="wrap">
+    <nav id="stops" aria-label="Tour contents">
+      <h2>Explore nine stops</h2>
+      <ol>
+        <li><a href="#hosted">Hosted request path</a></li>
+        <li><a href="#application">Inside a route Lambda</a></li>
+        <li><a href="#access">Hosted caller permissions</a></li>
+        <li><a href="#data">One table, three kinds of data</a></li>
+        <li><a href="#create">Create a movie atomically</a></li>
+        <li><a href="#conditional">Conditional replace or delete</a></li>
+        <li><a href="#pagination">Bounded list pagination</a></li>
+        <li><a href="#telemetry">Where to start diagnosing</a></li>
+        <li><a href="#release">Build once, promote in two stages</a></li>
+      </ol>
+    </nav>
+  </div>
+  <main class="wrap" id="content">
+    <section id="hosted" aria-labelledby="hosted-heading">
+      <p class="eyebrow">Stop 1 of 9</p>
+      <h2 id="hosted-heading">Hosted request path</h2>
+      <p>A signed client calls API Gateway REST. Gateway either rejects the request or invokes one .NET Lambda for the operation. Movie routes and readiness can reach DynamoDB; liveness does not.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="hosted-title hosted-desc">
+  <title id="hosted-title">Hosted request path</title>
+  <desc id="hosted-desc">A signed client calls API Gateway REST. Gateway either rejects the request or invokes one .NET Lambda for the operation. Movie routes and readiness can reach DynamoDB; liveness does not.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="hosted-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#hosted-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#hosted-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#hosted-arrow)"/>
+  <path class="link" d="M687 106 L687 147" marker-end="url(#hosted-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">AWS caller</text>
+    <text class="note" x="13" y="61">Signs the HTTP request</text>
+    <text class="note" x="13" y="77">for execute-api</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">API Gateway REST</text>
+    <text class="note" x="13" y="61">Checks SigV4 and grants</text>
+    <text class="note" x="13" y="77">for this stage and route</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">.NET 10 Lambda</text>
+    <text class="note" x="13" y="61">One function per operation</text>
+    <text class="note" x="13" y="77">Liveness skips storage</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Gateway rejection</text>
+    <text class="note" x="13" y="61">No application invocation</text>
+  </g>
+  <g transform="translate(566 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">DynamoDB</text>
+    <text class="note" x="13" y="61">Read, query or write as needed</text>
+    <text class="note" x="13" y="77">Readiness checks table access</text>
+  </g>
+</svg>
+        <figcaption>Sign each hosted request for the API&#x27;s region and execute-api service. The caller does not need table permissions; the selected function uses its own execution role.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="../ARCHITECTURE.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="application" aria-labelledby="application-heading">
+      <p class="eyebrow">Stop 2 of 9</p>
+      <h2 id="application-heading">Inside a route Lambda</h2>
+      <p>The route adapter reads and validates the API Gateway proxy request. A typed operation applies movie rules and goes through the DynamoDB adapter only when storage is required. Invalid input is rejected without a write.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="application-title application-desc">
+  <title id="application-title">Inside a route Lambda</title>
+  <desc id="application-desc">The route adapter reads and validates the API Gateway proxy request. A typed operation applies movie rules and goes through the DynamoDB adapter only when storage is required. Invalid input is rejected without a write.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="application-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#application-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#application-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#application-arrow)"/>
+  <path class="link" d="M687 106 L687 147" marker-end="url(#application-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">REST proxy event</text>
+    <text class="note" x="13" y="61">Path, query, headers</text>
+    <text class="note" x="13" y="77">and optional JSON body</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Route adapter</text>
+    <text class="note" x="13" y="61">Parse and validate input</text>
+    <text class="note" x="13" y="77">Run within a time budget</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">Typed operation</text>
+    <text class="note" x="13" y="61">Apply movie rules</text>
+    <text class="note" x="13" y="77">Use the storage adapter</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Application error</text>
+    <text class="note" x="13" y="61">Problem Details + traceId</text>
+    <text class="note" x="13" y="77">No write on invalid input</text>
+  </g>
+  <g transform="translate(566 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">REST proxy response</text>
+    <text class="note" x="13" y="61">Status, headers and body</text>
+    <text class="note" x="13" y="77">ETag when applicable</text>
+  </g>
+</svg>
+        <figcaption>Common transport code handles JSON, response headers, deadlines and application error responses. The operation owns the movie rules; the adapter owns storage keys.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="../ARCHITECTURE.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="access" aria-labelledby="access-heading">
+      <p class="eyebrow">Stop 3 of 9</p>
+      <h2 id="access-heading">Hosted caller permissions</h2>
+      <p>All hosted requests are signed and scoped to the stage, method and path. Readers can use movie GET routes, writers can read and mutate movies, and health callers receive only probe access unless granted more separately.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="access-title access-desc">
+  <title id="access-title">Hosted caller permissions</title>
+  <desc id="access-desc">All hosted requests are signed and scoped to the stage, method and path. Readers can use movie GET routes, writers can read and mutate movies, and health callers receive only probe access unless granted more separately.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="access-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M139 106 L139 147" marker-end="url(#access-arrow)"/>
+  <path class="link" d="M413 106 L413 147" marker-end="url(#access-arrow)"/>
+  <path class="link" d="M687 106 L687 147" marker-end="url(#access-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">Reader</text>
+    <text class="note" x="13" y="61">Signs with reader credentials</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">Writer</text>
+    <text class="note" x="13" y="61">Signs with writer credentials</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">Health caller</text>
+    <text class="note" x="13" y="61">Signs with health credentials</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Movie GETs</text>
+    <text class="note" x="13" y="61">List, detail and related</text>
+    <text class="note" x="13" y="77">directors or credits only</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Read and mutate</text>
+    <text class="note" x="13" y="61">Movie GETs, POST, PUT</text>
+    <text class="note" x="13" y="77">and DELETE</text>
+  </g>
+  <g transform="translate(566 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Health GETs</text>
+    <text class="note" x="13" y="61">Live without storage</text>
+    <text class="note" x="13" y="77">Ready checks the table</text>
+  </g>
+</svg>
+        <figcaption>IAM policies for callers and Lambda execution roles are different boundaries. Without a grant for the requested route, Gateway rejects the request before application code runs.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="security.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="data" aria-labelledby="data-heading">
+      <p class="eyebrow">Stop 4 of 9</p>
+      <h2 id="data-heading">One table, three kinds of data</h2>
+      <p>The base table has PK and SK. The movie detail row contains the ordered aggregate; immutable person and genre records and the normalized-name mapping are reusable. Summaries in CATALOG and GENRE partitions are ordered by year and movie ULID.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="data-title data-desc">
+  <title id="data-title">One table, three kinds of data</title>
+  <desc id="data-desc">The base table has PK and SK. The movie detail row contains the ordered aggregate; immutable person and genre records and the normalized-name mapping are reusable. Summaries in CATALOG and GENRE partitions are ordered by year and movie ULID.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="data-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M413 106 L139 147" marker-end="url(#data-arrow)"/>
+  <path class="link" d="M413 106 L413 147" marker-end="url(#data-arrow)"/>
+  <path class="link" d="M413 106 L687 147" marker-end="url(#data-arrow)"/>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">DynamoDB base table</text>
+    <text class="note" x="13" y="61">String partition and sort keys</text>
+    <text class="note" x="13" y="77">PK and SK</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Movie aggregate</text>
+    <text class="note" x="13" y="61">MOVIE#ID / DETAIL</text>
+    <text class="note" x="13" y="77">Version and ordered links</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Reusable references</text>
+    <text class="note" x="13" y="61">PERSON#ID and GENRE_ID#ID</text>
+    <text class="note" x="13" y="77">GENRE_NAME#NORMALIZED</text>
+  </g>
+  <g transform="translate(566 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Materialized summaries</text>
+    <text class="note" x="13" y="61">CATALOG or GENRE#…</text>
+    <text class="note" x="13" y="77">Sorted by YYYY#movieId</text>
+  </g>
+</svg>
+        <figcaption>This is a logical item map, not three physical tables. Changing a movie updates the root and affected summary rows in one DynamoDB transaction.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="data-model.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="create" aria-labelledby="create-heading">
+      <p class="eyebrow">Stop 5 of 9</p>
+      <h2 id="create-heading">Create a movie atomically</h2>
+      <p>POST validates the input, resolves or allocates references, and submits one transaction. Success returns 201, Location and ETag. A competing normalized genre name can produce a 409 and no partial commit.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="create-title create-desc">
+  <title id="create-title">Create a movie atomically</title>
+  <desc id="create-desc">POST validates the input, resolves or allocates references, and submits one transaction. Success returns 201, Location and ETag. A competing normalized genre name can produce a 409 and no partial commit.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="create-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#create-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#create-arrow)"/>
+  <path class="link rejection" d="M139 106 L139 147" marker-end="url(#create-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#create-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">POST /movies</text>
+    <text class="note" x="13" y="61">Validate JSON and links</text>
+    <text class="note" x="13" y="77">Resolve IDs, names and refs</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">DynamoDB transaction</text>
+    <text class="note" x="13" y="61">Condition new root and name</text>
+    <text class="note" x="13" y="77">Write root, refs and summaries</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">201 Created</text>
+    <text class="note" x="13" y="61">Persisted details</text>
+    <text class="note" x="13" y="77">Location and ETag</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Invalid input</text>
+    <text class="note" x="13" y="61">Reject before writing</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">409 Conflict</text>
+    <text class="note" x="13" y="61">E.g. competing genre name</text>
+    <text class="note" x="13" y="77">No partial write</text>
+  </g>
+</svg>
+        <figcaption>One transaction creates the root, affected summary rows and new references. If the outcome is uncertain, check whether a movie was created before trying POST again.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="core-flows.md#create-validate-resolve-commit">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="conditional" aria-labelledby="conditional-heading">
+      <p class="eyebrow">Stop 6 of 9</p>
+      <h2 id="conditional-heading">Conditional replace or delete</h2>
+      <p>PUT or DELETE checks If-Match, reads the current detail row, and commits only when the root still has the expected version. A missing or malformed tag is rejected, and a stale writer receives 412 without a second successful change.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="conditional-title conditional-desc">
+  <title id="conditional-title">Conditional replace or delete</title>
+  <desc id="conditional-desc">PUT or DELETE checks If-Match, reads the current detail row, and commits only when the root still has the expected version. A missing or malformed tag is rejected, and a stale writer receives 412 without a second successful change.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="conditional-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#conditional-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#conditional-arrow)"/>
+  <path class="link rejection" d="M139 106 L139 147" marker-end="url(#conditional-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#conditional-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">PUT or DELETE</text>
+    <text class="note" x="13" y="61">Require one strong, quoted</text>
+    <text class="note" x="13" y="77">If-Match tag</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Versioned transaction</text>
+    <text class="note" x="13" y="61">Read root and build diff</text>
+    <text class="note" x="13" y="77">Commit if version still matches</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">Committed</text>
+    <text class="note" x="13" y="61">PUT: 200 and new ETag</text>
+    <text class="note" x="13" y="77">DELETE: 204, no body</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Missing or invalid tag</text>
+    <text class="note" x="13" y="61">428 missing / 400 malformed</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">404 missing / 412 stale</text>
+    <text class="note" x="13" y="61">Never upsert a missing movie</text>
+    <text class="note" x="13" y="77">Re-read before another edit</text>
+  </g>
+</svg>
+        <figcaption>A stale client must re-read and reconcile. The transaction changes the root and every affected summary without deleting shared people or genres.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="core-flows.md#replace-or-delete-one-winner-for-a-version">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="pagination" aria-labelledby="pagination-heading">
+      <p class="eyebrow">Stop 7 of 9</p>
+      <h2 id="pagination-heading">Bounded list pagination</h2>
+      <p>GET /movies validates filters and the optional filter-scoped cursor, then queries one base-table partition by year and movie ULID. A continuation is returned if the query can continue; the last page omits it.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="pagination-title pagination-desc">
+  <title id="pagination-title">Bounded list pagination</title>
+  <desc id="pagination-desc">GET /movies validates filters and the optional filter-scoped cursor, then queries one base-table partition by year and movie ULID. A continuation is returned if the query can continue; the last page omits it.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="pagination-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#pagination-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#pagination-arrow)"/>
+  <path class="link rejection" d="M139 106 L139 147" marker-end="url(#pagination-arrow)"/>
+  <path class="link" d="M413 106 L413 147" marker-end="url(#pagination-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">GET /movies</text>
+    <text class="note" x="13" y="61">Validate genre, years and</text>
+    <text class="note" x="13" y="77">optional scoped cursor</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Query one partition</text>
+    <text class="note" x="13" y="61">CATALOG or one genre</text>
+    <text class="note" x="13" y="77">Year, then movie ULID</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">200 Summary page</text>
+    <text class="note" x="13" y="61">Return items and nextCursor</text>
+    <text class="note" x="13" y="77">only if paging can continue</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">400 Invalid input</text>
+    <text class="note" x="13" y="61">Malformed or wrong-scope</text>
+    <text class="note" x="13" y="77">cursor never reaches storage</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Bounded query</text>
+    <text class="note" x="13" y="61">Page size 1–100, default 50</text>
+    <text class="note" x="13" y="77">DynamoDB may stop at 1 MB</text>
+  </g>
+</svg>
+        <figcaption>A short page can have a continuation. A cursor resumes a query position, not a snapshot. Use the same normalized filters on the next request.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="core-flows.md#list-one-partition-a-bounded-continuation">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="telemetry" aria-labelledby="telemetry-heading">
+      <p class="eyebrow">Stop 8 of 9</p>
+      <h2 id="telemetry-heading">Where to start diagnosing</h2>
+      <p>For hosted diagnostics, correlate the API Gateway request with the route Lambda and when relevant the DynamoDB table. Gateway rejects may not invoke Lambda. Use the application traceId when present, and avoid logging payloads or sensitive request headers.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="telemetry-title telemetry-desc">
+  <title id="telemetry-title">Where to start diagnosing</title>
+  <desc id="telemetry-desc">For hosted diagnostics, correlate the API Gateway request with the route Lambda and when relevant the DynamoDB table. Gateway rejects may not invoke Lambda. Use the application traceId when present, and avoid logging payloads or sensitive request headers.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="telemetry-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M139 106 L413 147" marker-end="url(#telemetry-arrow)"/>
+  <path class="link" d="M413 106 L413 147" marker-end="url(#telemetry-arrow)"/>
+  <path class="link" d="M687 106 L413 147" marker-end="url(#telemetry-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">API Gateway</text>
+    <text class="note" x="13" y="61">Status, latency and request ID</text>
+    <text class="note" x="13" y="77">May reject before Lambda</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">Route Lambda</text>
+    <text class="note" x="13" y="61">Outcome, duration and traceId</text>
+    <text class="note" x="13" y="77">No raw request event</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">DynamoDB</text>
+    <text class="note" x="13" y="61">Throttling and transaction</text>
+    <text class="note" x="13" y="77">signals when available</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#dceefd" stroke="#2372a6"/>
+    <text class="role" x="13" y="18">CALLER / OBSERVER</text>
+    <text class="label" x="13" y="41">CloudWatch diagnosis</text>
+    <text class="note" x="13" y="61">Compare same stage and time</text>
+    <text class="note" x="13" y="77">Keep sensitive input out</text>
+  </g>
+</svg>
+        <figcaption>When liveness succeeds and readiness fails, look at dependency access, throttling or timeout. When a request fails before Lambda runs, begin with Gateway and IAM rather than DynamoDB.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="observability.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+    <section id="release" aria-labelledby="release-heading">
+      <p class="eyebrow">Stop 9 of 9</p>
+      <h2 id="release-heading">Build once, promote in two stages</h2>
+      <p>A successful trusted main build yields one attested package. Dev and production changes each need a reviewed change set and separate approval, and production depends on passing signed dev smoke. Verification failure stops the release.</p>
+      <figure>
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="release-title release-desc">
+  <title id="release-title">Build once, promote in two stages</title>
+  <desc id="release-desc">A successful trusted main build yields one attested package. Dev and production changes each need a reviewed change set and separate approval, and production depends on passing signed dev smoke. Verification failure stops the release.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="release-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M260 62 L289 62" marker-end="url(#release-arrow)"/>
+  <path class="link" d="M534 62 L563 62" marker-end="url(#release-arrow)"/>
+  <path class="link rejection" d="M413 106 L413 147" marker-end="url(#release-arrow)"/>
+  <g transform="translate(18 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">Trusted main</text>
+    <text class="note" x="13" y="61">Build, checksum and attest</text>
+    <text class="note" x="13" y="77">a single package</text>
+  </g>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Dev gate</text>
+    <text class="note" x="13" y="61">Review change set and approve</text>
+    <text class="note" x="13" y="77">Run signed read/write smoke</text>
+  </g>
+  <g transform="translate(566 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#fff0ce" stroke="#8d5600"/>
+    <text class="role" x="13" y="18">GUARD / BOUNDARY</text>
+    <text class="label" x="13" y="41">Production gate</text>
+    <text class="note" x="13" y="61">Review and approve separately</text>
+    <text class="note" x="13" y="77">Same bytes; GET-only smoke</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#ffe4e3" stroke="#9d3e40"/>
+    <text class="role" x="13" y="18">REJECTION / STOP</text>
+    <text class="label" x="13" y="41">Stop on failed gate</text>
+    <text class="note" x="13" y="61">No approval or smoke failure</text>
+    <text class="note" x="13" y="77">means no further promotion</text>
+  </g>
+</svg>
+        <figcaption>Promote identical artifact bytes; never rebuild in deployment. Dev smoke can exercise writes, while production smoke is read-only. Rolling back Lambda code does not restore table data.</figcaption>
+      </figure>
+      <p class="section-links">
+        <a href="deployment.md">Read more in the repository</a>
+        <a href="#stops">Back to tour contents</a>
+      </p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <p>This file contains the entire tour. Links to the guides work in a checkout
+    but aren't needed for offline reading. The drawings describe the design,
+    not observed performance or a verified AWS deployment.</p>
+  </footer>
+</body>
+</html>

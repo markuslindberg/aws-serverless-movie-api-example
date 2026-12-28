@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="826" height="256"
+     viewBox="0 0 826 256" role="img" aria-labelledby="data-title data-desc">
+  <title id="data-title">One table, three kinds of data</title>
+  <desc id="data-desc">The base table has PK and SK. The movie detail row contains the ordered aggregate; immutable person and genre records and the normalized-name mapping are reusable. Summaries in CATALOG and GENRE partitions are ordered by year and movie ULID.</desc>
+  <style>
+    .canvas { fill: #f8fafc; }
+    .box { stroke-width: 1.5; }
+    text { font-family: system-ui, sans-serif; fill: #14283b; }
+    .role { font-size: 11px; font-weight: 700; letter-spacing: 0.045em; }
+    .label { font-size: 17px; font-weight: 700; }
+    .note { font-size: 14px; }
+    .link { fill: none; stroke: #344a60; stroke-width: 2; }
+    .rejection { stroke-dasharray: 4 3; }
+  </style>
+  <defs>
+    <marker id="data-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#344a60"/>
+    </marker>
+  </defs>
+  <rect class="canvas" width="826" height="256" rx="14"/>
+  <path class="link" d="M413 106 L139 147" marker-end="url(#data-arrow)"/>
+  <path class="link" d="M413 106 L413 147" marker-end="url(#data-arrow)"/>
+  <path class="link" d="M413 106 L687 147" marker-end="url(#data-arrow)"/>
+  <g transform="translate(292 18)">
+    <rect class="box" width="242" height="88" rx="9" fill="#e0f6ee" stroke="#20755e"/>
+    <text class="role" x="13" y="18">OPERATION / RESULT</text>
+    <text class="label" x="13" y="41">DynamoDB base table</text>
+    <text class="note" x="13" y="61">String partition and sort keys</text>
+    <text class="note" x="13" y="77">PK and SK</text>
+  </g>
+  <g transform="translate(18 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Movie aggregate</text>
+    <text class="note" x="13" y="61">MOVIE#ID / DETAIL</text>
+    <text class="note" x="13" y="77">Version and ordered links</text>
+  </g>
+  <g transform="translate(292 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Reusable references</text>
+    <text class="note" x="13" y="61">PERSON#ID and GENRE_ID#ID</text>
+    <text class="note" x="13" y="77">GENRE_NAME#NORMALIZED</text>
+  </g>
+  <g transform="translate(566 150)">
+    <rect class="box" width="242" height="88" rx="9" fill="#eee7fa" stroke="#6750a4"/>
+    <text class="role" x="13" y="18">STORAGE / DATA</text>
+    <text class="label" x="13" y="41">Materialized summaries</text>
+    <text class="note" x="13" y="61">CATALOG or GENRE#…</text>
+    <text class="note" x="13" y="77">Sorted by YYYY#movieId</text>
+  </g>
+</svg>

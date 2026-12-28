@@ -1,0 +1,9 @@
+{
+  "title": "Signal on the Shore",
+  "year": 2024,
+  "runtime": 94,
+  "rating": 7.6,
+  "genres": [{"name": "Drama"}],
+  "directors": [{"name": "Leonie Vale", "key": "director"}],
+  "characters": [{"name": "June", "role": "Navigator", "actor": {"ref": "director"}}]
+}

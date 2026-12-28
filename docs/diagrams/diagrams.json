@@ -1,0 +1,135 @@
+[
+  {
+    "id": "hosted",
+    "title": "Hosted request path",
+    "summary": "A signed client calls API Gateway REST. Gateway either rejects the request or invokes one .NET Lambda for the operation. Movie routes and readiness can reach DynamoDB; liveness does not.",
+    "takeaway": "Sign each hosted request for the API's region and execute-api service. The caller does not need table permissions; the selected function uses its own execution role.",
+    "doc": "../ARCHITECTURE.md",
+    "nodes": [
+      ["caller", 0, 0, "actor", "AWS caller", "Signs the HTTP request", "for execute-api"],
+      ["gateway", 1, 0, "gate", "API Gateway REST", "Checks SigV4 and grants", "for this stage and route"],
+      ["lambda", 2, 0, "work", ".NET 10 Lambda", "One function per operation", "Liveness skips storage"],
+      ["denied", 1, 1, "stop", "Gateway rejection", "No application invocation"],
+      ["table", 2, 1, "data", "DynamoDB", "Read, query or write as needed", "Readiness checks table access"]
+    ],
+    "arrows": [["caller", "gateway"], ["gateway", "lambda"], ["gateway", "denied"], ["lambda", "table"]]
+  },
+  {
+    "id": "application",
+    "title": "Inside a route Lambda",
+    "summary": "The route adapter reads and validates the API Gateway proxy request. A typed operation applies movie rules and goes through the DynamoDB adapter only when storage is required. Invalid input is rejected without a write.",
+    "takeaway": "Common transport code handles JSON, response headers, deadlines and application error responses. The operation owns the movie rules; the adapter owns storage keys.",
+    "doc": "../ARCHITECTURE.md",
+    "nodes": [
+      ["event", 0, 0, "actor", "REST proxy event", "Path, query, headers", "and optional JSON body"],
+      ["adapter", 1, 0, "gate", "Route adapter", "Parse and validate input", "Run within a time budget"],
+      ["operation", 2, 0, "work", "Typed operation", "Apply movie rules", "Use the storage adapter"],
+      ["error", 1, 1, "stop", "Application error", "Problem Details + traceId", "No write on invalid input"],
+      ["response", 2, 1, "data", "REST proxy response", "Status, headers and body", "ETag when applicable"]
+    ],
+    "arrows": [["event", "adapter"], ["adapter", "operation"], ["adapter", "error"], ["operation", "response"]]
+  },
+  {
+    "id": "access",
+    "title": "Hosted caller permissions",
+    "summary": "All hosted requests are signed and scoped to the stage, method and path. Readers can use movie GET routes, writers can read and mutate movies, and health callers receive only probe access unless granted more separately.",
+    "takeaway": "IAM policies for callers and Lambda execution roles are different boundaries. Without a grant for the requested route, Gateway rejects the request before application code runs.",
+    "doc": "security.md",
+    "nodes": [
+      ["reader", 0, 0, "actor", "Reader", "Signs with reader credentials"],
+      ["writer", 1, 0, "actor", "Writer", "Signs with writer credentials"],
+      ["health", 2, 0, "actor", "Health caller", "Signs with health credentials"],
+      ["reads", 0, 1, "gate", "Movie GETs", "List, detail and related", "directors or credits only"],
+      ["writes", 1, 1, "gate", "Read and mutate", "Movie GETs, POST, PUT", "and DELETE"],
+      ["probes", 2, 1, "gate", "Health GETs", "Live without storage", "Ready checks the table"]
+    ],
+    "arrows": [["reader", "reads"], ["writer", "writes"], ["health", "probes"]]
+  },
+  {
+    "id": "data",
+    "title": "One table, three kinds of data",
+    "summary": "The base table has PK and SK. The movie detail row contains the ordered aggregate; immutable person and genre records and the normalized-name mapping are reusable. Summaries in CATALOG and GENRE partitions are ordered by year and movie ULID.",
+    "takeaway": "This is a logical item map, not three physical tables. Changing a movie updates the root and affected summary rows in one DynamoDB transaction.",
+    "doc": "data-model.md",
+    "nodes": [
+      ["table", 1, 0, "work", "DynamoDB base table", "String partition and sort keys", "PK and SK"],
+      ["detail", 0, 1, "data", "Movie aggregate", "MOVIE#ID / DETAIL", "Version and ordered links"],
+      ["refs", 1, 1, "data", "Reusable references", "PERSON#ID and GENRE_ID#ID", "GENRE_NAME#NORMALIZED"],
+      ["listing", 2, 1, "data", "Materialized summaries", "CATALOG or GENRE#…", "Sorted by YYYY#movieId"]
+    ],
+    "arrows": [["table", "detail"], ["table", "refs"], ["table", "listing"]]
+  },
+  {
+    "id": "create",
+    "title": "Create a movie atomically",
+    "summary": "POST validates the input, resolves or allocates references, and submits one transaction. Success returns 201, Location and ETag. A competing normalized genre name can produce a 409 and no partial commit.",
+    "takeaway": "One transaction creates the root, affected summary rows and new references. If the outcome is uncertain, check whether a movie was created before trying POST again.",
+    "doc": "core-flows.md#create-validate-resolve-commit",
+    "nodes": [
+      ["input", 0, 0, "gate", "POST /movies", "Validate JSON and links", "Resolve IDs, names and refs"],
+      ["commit", 1, 0, "data", "DynamoDB transaction", "Condition new root and name", "Write root, refs and summaries"],
+      ["created", 2, 0, "work", "201 Created", "Persisted details", "Location and ETag"],
+      ["invalid", 0, 1, "stop", "Invalid input", "Reject before writing"],
+      ["conflict", 1, 1, "stop", "409 Conflict", "E.g. competing genre name", "No partial write"]
+    ],
+    "arrows": [["input", "commit"], ["commit", "created"], ["input", "invalid"], ["commit", "conflict"]]
+  },
+  {
+    "id": "conditional",
+    "title": "Conditional replace or delete",
+    "summary": "PUT or DELETE checks If-Match, reads the current detail row, and commits only when the root still has the expected version. A missing or malformed tag is rejected, and a stale writer receives 412 without a second successful change.",
+    "takeaway": "A stale client must re-read and reconcile. The transaction changes the root and every affected summary without deleting shared people or genres.",
+    "doc": "core-flows.md#replace-or-delete-one-winner-for-a-version",
+    "nodes": [
+      ["tag", 0, 0, "gate", "PUT or DELETE", "Require one strong, quoted", "If-Match tag"],
+      ["commit", 1, 0, "data", "Versioned transaction", "Read root and build diff", "Commit if version still matches"],
+      ["success", 2, 0, "work", "Committed", "PUT: 200 and new ETag", "DELETE: 204, no body"],
+      ["invalid", 0, 1, "stop", "Missing or invalid tag", "428 missing / 400 malformed"],
+      ["stale", 1, 1, "stop", "404 missing / 412 stale", "Never upsert a missing movie", "Re-read before another edit"]
+    ],
+    "arrows": [["tag", "commit"], ["commit", "success"], ["tag", "invalid"], ["commit", "stale"]]
+  },
+  {
+    "id": "pagination",
+    "title": "Bounded list pagination",
+    "summary": "GET /movies validates filters and the optional filter-scoped cursor, then queries one base-table partition by year and movie ULID. A continuation is returned if the query can continue; the last page omits it.",
+    "takeaway": "A short page can have a continuation. A cursor resumes a query position, not a snapshot. Use the same normalized filters on the next request.",
+    "doc": "core-flows.md#list-one-partition-a-bounded-continuation",
+    "nodes": [
+      ["filters", 0, 0, "gate", "GET /movies", "Validate genre, years and", "optional scoped cursor"],
+      ["query", 1, 0, "data", "Query one partition", "CATALOG or one genre", "Year, then movie ULID"],
+      ["page", 2, 0, "work", "200 Summary page", "Return items and nextCursor", "only if paging can continue"],
+      ["invalid", 0, 1, "stop", "400 Invalid input", "Malformed or wrong-scope", "cursor never reaches storage"],
+      ["boundary", 1, 1, "gate", "Bounded query", "Page size 1–100, default 50", "DynamoDB may stop at 1 MB"]
+    ],
+    "arrows": [["filters", "query"], ["query", "page"], ["filters", "invalid"], ["query", "boundary"]]
+  },
+  {
+    "id": "telemetry",
+    "title": "Where to start diagnosing",
+    "summary": "For hosted diagnostics, correlate the API Gateway request with the route Lambda and when relevant the DynamoDB table. Gateway rejects may not invoke Lambda. Use the application traceId when present, and avoid logging payloads or sensitive request headers.",
+    "takeaway": "When liveness succeeds and readiness fails, look at dependency access, throttling or timeout. When a request fails before Lambda runs, begin with Gateway and IAM rather than DynamoDB.",
+    "doc": "observability.md",
+    "nodes": [
+      ["gateway", 0, 0, "gate", "API Gateway", "Status, latency and request ID", "May reject before Lambda"],
+      ["lambda", 1, 0, "work", "Route Lambda", "Outcome, duration and traceId", "No raw request event"],
+      ["table", 2, 0, "data", "DynamoDB", "Throttling and transaction", "signals when available"],
+      ["operator", 1, 1, "actor", "CloudWatch diagnosis", "Compare same stage and time", "Keep sensitive input out"]
+    ],
+    "arrows": [["gateway", "operator"], ["lambda", "operator"], ["table", "operator"]]
+  },
+  {
+    "id": "release",
+    "title": "Build once, promote in two stages",
+    "summary": "A successful trusted main build yields one attested package. Dev and production changes each need a reviewed change set and separate approval, and production depends on passing signed dev smoke. Verification failure stops the release.",
+    "takeaway": "Promote identical artifact bytes; never rebuild in deployment. Dev smoke can exercise writes, while production smoke is read-only. Rolling back Lambda code does not restore table data.",
+    "doc": "deployment.md",
+    "nodes": [
+      ["main", 0, 0, "work", "Trusted main", "Build, checksum and attest", "a single package"],
+      ["dev", 1, 0, "gate", "Dev gate", "Review change set and approve", "Run signed read/write smoke"],
+      ["prod", 2, 0, "gate", "Production gate", "Review and approve separately", "Same bytes; GET-only smoke"],
+      ["stop", 1, 1, "stop", "Stop on failed gate", "No approval or smoke failure", "means no further promotion"]
+    ],
+    "arrows": [["main", "dev"], ["dev", "prod"], ["dev", "stop"]]
+  }
+]

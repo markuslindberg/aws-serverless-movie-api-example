@@ -1,0 +1,6 @@
+{
+  "Parameters": {
+    "MOVIES_TABLE": "movies-local",
+    "DYNAMODB_LOCAL_URL": "http://dynamodb-local:8000"
+  }
+}

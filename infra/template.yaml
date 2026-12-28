@@ -1,0 +1,1075 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Movies API REST endpoints and greenfield DynamoDB store
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  AttachSmokeRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Attach invoke policies to the existing stack-name-smoke role.
+  AlarmTopicArn:
+    Type: String
+    Default: ''
+    Description: Optional existing SNS topic ARN for operational alarm notifications.
+
+Conditions:
+  IsProduction: !Equals [!Ref Stage, prod]
+  HasSmokeRole: !Equals [!Ref AttachSmokeRole, 'true']
+  AttachDevWriter: !And [!Condition HasSmokeRole, !Not [!Condition IsProduction]]
+  AttachProdReader: !And [!Condition HasSmokeRole, !Condition IsProduction]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
+
+Globals:
+  Function:
+    Runtime: dotnet10
+    CodeUri: ../src/MovieApi
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 8
+    ReservedConcurrentExecutions: !If [IsProduction, 5, 2]
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: INFO
+    Environment:
+      Variables:
+        MOVIES_TABLE: !Ref MoviesTable
+    Tags:
+      Application: movie-api
+      Stage: !Ref Stage
+
+Resources:
+  MovieRestApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      StageName: !Ref Stage
+      EndpointConfiguration: REGIONAL
+      OpenApiVersion: 3.0.1
+      Mode: overwrite
+      FailOnWarnings: true
+      TracingEnabled: true
+      MinimumCompressionSize: 1024
+      AccessLogSetting:
+        DestinationArn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${GatewayAccessLogs}'
+        Format: >-
+          {"requestId":"$context.requestId","extendedRequestId":"$context.extendedRequestId","integrationRequestId":"$context.integration.requestId","traceId":"$context.xrayTraceId","method":"$context.httpMethod","route":"$context.resourcePath","status":$context.status,"latencyMs":"$context.responseLatency","integrationMs":"$context.integrationLatency","responseType":"$context.error.responseType"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          LoggingLevel: 'OFF'
+          DataTraceEnabled: false
+          MetricsEnabled: true
+          ThrottlingRateLimit: !If [IsProduction, 25, 5]
+          ThrottlingBurstLimit: !If [IsProduction, 50, 10]
+      DefinitionBody:
+        openapi: 3.0.1
+        info:
+          title: Movies API
+          version: 2.0.0
+          description: >-
+            All hosted requests are signed with AWS Signature Version 4 (service
+            execute-api). Movie reads, edits and health probes have distinct IAM
+            permissions. API Gateway authentication, throttling and integration
+            failures can use a different response body from application errors.
+        paths:
+          /movies:
+            get:
+              operationId: listMovies
+              security: [{AWS_IAM: []}]
+              summary: Page through movie summaries ordered by year and then movie ID.
+              parameters:
+                - name: genre
+                  in: query
+                  schema: {type: string, maxLength: 80}
+                - name: yearMin
+                  in: query
+                  description: Inclusive lower bound.
+                  schema: {type: integer, minimum: 1000, maximum: 9999}
+                - name: yearMax
+                  in: query
+                  description: Inclusive upper bound.
+                  schema: {type: integer, minimum: 1000, maximum: 9999}
+                - name: pageSize
+                  in: query
+                  description: Defaults to 50.
+                  schema: {type: integer, minimum: 1, maximum: 100}
+                - name: cursor
+                  in: query
+                  description: Opaque cursor from the preceding response, used with the same filters. Paging is not a snapshot.
+                  schema: {type: string, maxLength: 1024}
+              responses:
+                '200':
+                  description: Matching summaries (possibly empty); no nextCursor on the final page.
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/MoviePage'}
+                '400': {description: 'Invalid filter or cursor.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ListFunction.Arn}/invocations
+            post:
+              operationId: createMovie
+              security: [{AWS_IAM: []}]
+              summary: Create a movie and return its server-assigned identity.
+              description: This operation is not idempotent. Verify the outcome before retrying an uncertain request.
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema: {$ref: '#/components/schemas/MovieInput'}
+                    x-movie-client-example:
+                      title: Signal on the Shore
+                      year: 2024
+                      runtime: 94
+                      rating: 7.6
+                      genres: [{name: Drama}]
+                      directors: [{name: Leonie Vale, key: director}]
+                      characters: [{name: June, role: Navigator, actor: {ref: director}}]
+              responses:
+                '201':
+                  description: Created movie.
+                  headers:
+                    Location:
+                      description: Relative path of the new resource.
+                      schema: {type: string}
+                    ETag:
+                      description: Quoted strong entity tag.
+                      schema: {type: string}
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/MovieDetails'}
+                '400': {description: 'Invalid movie input or reference.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '409': {description: 'Concurrent write or uniqueness conflict.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '413': {description: 'The 128 KiB application request, storage or gateway size budget was exceeded. Platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '415': {description: 'Use application/json with UTF-8 encoding.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; verify the write outcome before retrying.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CreateFunction.Arn}/invocations
+          /movies/{movieId}:
+            parameters:
+              - {name: movieId, in: path, required: true, schema: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}}
+            get:
+              operationId: getMovie
+              security: [{AWS_IAM: []}]
+              summary: Read a movie with its ordered relationships.
+              responses:
+                '200':
+                  description: Movie and current strong entity tag.
+                  headers:
+                    ETag: {schema: {type: string}}
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/MovieDetails'}
+                '400': {description: 'Invalid movie ID.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '404': {description: 'Movie not found.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetFunction.Arn}/invocations
+            put:
+              operationId: replaceMovie
+              security: [{AWS_IAM: []}]
+              summary: Replace the movie and all its links using the current entity tag.
+              parameters:
+                - name: If-Match
+                  in: header
+                  required: true
+                  description: Current single strong, quoted ETag. Weak tags, wildcards and lists are invalid.
+                  schema: {type: string}
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema: {$ref: '#/components/schemas/MovieInput'}
+              responses:
+                '200':
+                  description: Replaced movie and new strong entity tag.
+                  headers:
+                    ETag: {schema: {type: string}}
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/MovieDetails'}
+                '400': {description: 'Invalid movie input, ID, reference or entity tag.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '404': {description: 'Movie not found.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '409': {description: 'Concurrent write or uniqueness conflict.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '412': {description: 'Stale entity tag; read again before retrying.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '413': {description: 'The 128 KiB application request, storage or gateway size budget was exceeded. Platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '415': {description: 'Use application/json with UTF-8 encoding.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '428': {description: 'Supply the current ETag in If-Match.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; verify the write outcome before retrying.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReplaceFunction.Arn}/invocations
+            delete:
+              operationId: deleteMovie
+              security: [{AWS_IAM: []}]
+              summary: Delete the movie and its summaries without deleting reusable reference entities.
+              parameters:
+                - name: If-Match
+                  in: header
+                  required: true
+                  description: Current single strong, quoted ETag. Weak tags, wildcards and lists are invalid.
+                  schema: {type: string}
+              responses:
+                '204':
+                  description: Deleted; no response body.
+                '400': {description: 'Invalid movie ID or entity tag.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '404': {description: 'Movie not found.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '412': {description: 'Stale entity tag; read again before retrying.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '428': {description: 'Supply the current ETag in If-Match.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; verify the write outcome before retrying.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DeleteFunction.Arn}/invocations
+          /movies/{movieId}/characters:
+            parameters:
+              - {name: movieId, in: path, required: true, schema: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}}
+            get:
+              operationId: listCharacters
+              security: [{AWS_IAM: []}]
+              summary: Read character credits in stored order, with their actors.
+              responses:
+                '200':
+                  description: Character credits (possibly empty).
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/CharacterList'}
+                '400': {description: 'Invalid movie ID.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '404': {description: 'Movie not found.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CharactersFunction.Arn}/invocations
+          /movies/{movieId}/directors:
+            parameters:
+              - {name: movieId, in: path, required: true, schema: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}}
+            get:
+              operationId: listDirectors
+              security: [{AWS_IAM: []}]
+              summary: Read directors in stored order.
+              responses:
+                '200':
+                  description: Directors (possibly empty).
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/DirectorList'}
+                '400': {description: 'Invalid movie ID.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '404': {description: 'Movie not found.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '504': {description: 'Request deadline exceeded; platform failures may use a different body.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DirectorsFunction.Arn}/invocations
+          /health/live:
+            get:
+              operationId: checkLiveness
+              security: [{AWS_IAM: []}]
+              summary: Check whether the runtime can respond, without accessing storage.
+              responses:
+                '200': {description: 'The runtime responded.', content: {application/json: {schema: {$ref: '#/components/schemas/Health'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LiveFunction.Arn}/invocations
+          /health/ready:
+            get:
+              operationId: checkReadiness
+              security: [{AWS_IAM: []}]
+              summary: Check storage access with a bounded read that also succeeds on an empty table.
+              responses:
+                '200': {description: 'The storage access check succeeded.', content: {application/json: {schema: {$ref: '#/components/schemas/Health'}}}}
+                '403': {description: 'Signature or permissions rejected by API Gateway.'}
+                '429': {description: 'API Gateway throttled the request.'}
+                '500': {description: 'Unexpected application failure.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+                '503': {description: 'Dependency unavailable.', content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReadyFunction.Arn}/invocations
+        components:
+          securitySchemes:
+            AWS_IAM:
+              type: apiKey
+              in: header
+              name: Authorization
+              description: Sign with AWS Signature Version 4; this is not an API Gateway API key.
+              x-amazon-apigateway-authtype: awsSigv4
+          schemas:
+            Health:
+              type: object
+              required: [status]
+              properties:
+                status: {type: string, enum: [Healthy]}
+            CharacterList:
+              type: array
+              items: {$ref: '#/components/schemas/Character'}
+            DirectorList:
+              type: array
+              items: {$ref: '#/components/schemas/NamedReference'}
+            MovieSummary:
+              type: object
+              required: [movieId, title, year, runtime, rating]
+              properties:
+                movieId: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                title: {type: string}
+                year: {type: integer}
+                runtime: {type: integer, description: Minutes.}
+                rating: {type: number}
+            MoviePage:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items: {$ref: '#/components/schemas/MovieSummary'}
+                nextCursor: {type: string}
+            MovieDetails:
+              type: object
+              required: [movieId, title, year, runtime, rating, genres, directors, characters]
+              properties:
+                movieId: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                title: {type: string}
+                year: {type: integer}
+                runtime: {type: integer, description: Minutes.}
+                rating: {type: number}
+                genres:
+                  type: array
+                  items: {$ref: '#/components/schemas/NamedReference'}
+                directors:
+                  type: array
+                  items: {$ref: '#/components/schemas/NamedReference'}
+                characters:
+                  type: array
+                  items: {$ref: '#/components/schemas/Character'}
+            NamedReference:
+              type: object
+              required: [id, name]
+              properties:
+                id: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                name: {type: string}
+            Character:
+              type: object
+              required: [id, name, role, actor]
+              properties:
+                id: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                name: {type: string}
+                role: {type: string}
+                actor: {$ref: '#/components/schemas/NamedReference'}
+            MovieInput:
+              type: object
+              additionalProperties: false
+              description: >-
+                Supply all fields and arrays, including empty arrays to clear links.
+                Up to 40 total genres, directors and character credits are allowed.
+              required: [title, year, runtime, rating, genres, directors, characters]
+              properties:
+                title: {type: string, minLength: 1, maxLength: 200}
+                year: {type: integer, minimum: 1000, maximum: 9999}
+                runtime: {type: integer, minimum: 1, maximum: 1440, description: Minutes.}
+                rating: {type: number, minimum: 0, maximum: 10}
+                genres:
+                  type: array
+                  maxItems: 10
+                  items: {$ref: '#/components/schemas/GenreInput'}
+                directors:
+                  type: array
+                  maxItems: 30
+                  items: {$ref: '#/components/schemas/PersonInput'}
+                characters:
+                  type: array
+                  maxItems: 40
+                  items: {$ref: '#/components/schemas/CharacterInput'}
+            GenreInput:
+              type: object
+              additionalProperties: false
+              description: Supply an existing ID or a name, not both. Names are trimmed and normalized for uniqueness.
+              properties:
+                id: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                name: {type: string, minLength: 1, maxLength: 80}
+            PersonInput:
+              type: object
+              additionalProperties: false
+              description: >-
+                Supply an existing ID, a name to create a person, or a request-local
+                ref. Use key with name to declare a person reusable by ref in this request.
+              properties:
+                id: {type: string, pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'}
+                name: {type: string, minLength: 1, maxLength: 150}
+                key: {type: string, minLength: 1, maxLength: 50}
+                ref: {type: string, minLength: 1, maxLength: 50}
+            CharacterInput:
+              type: object
+              additionalProperties: false
+              required: [name, role, actor]
+              properties:
+                id:
+                  type: string
+                  pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'
+                  description: Existing credit ID for this movie on replacement; omit to add a credit.
+                name: {type: string, minLength: 1, maxLength: 150}
+                role: {type: string, minLength: 1, maxLength: 100}
+                actor: {$ref: '#/components/schemas/PersonInput'}
+            Problem:
+              type: object
+              required: [status, title, traceId]
+              properties:
+                type: {type: string}
+                title: {type: string}
+                status: {type: integer}
+                detail: {type: string}
+                traceId: {type: string}
+
+  MoviesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-movies'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: PK, AttributeType: S}
+        - {AttributeName: SK, AttributeType: S}
+      KeySchema:
+        - {AttributeName: PK, KeyType: HASH}
+        - {AttributeName: SK, KeyType: RANGE}
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProduction, true, false]
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
+      OnDemandThroughput:
+        MaxReadRequestUnits: !If [IsProduction, 1500, 250]
+        MaxWriteRequestUnits: !If [IsProduction, 2000, 500]
+      Tags:
+        - {Key: Application, Value: movie-api}
+        - {Key: Stage, Value: !Ref Stage}
+
+  ListFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-list'
+      Handler: MovieApi::MovieApi.Http.Functions::List
+      Role: !GetAtt ListRole.Arn
+      LoggingConfig: {LogGroup: !Ref ListLogs}
+  CreateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-create'
+      Handler: MovieApi::MovieApi.Http.Functions::Create
+      Role: !GetAtt CreateRole.Arn
+      LoggingConfig: {LogGroup: !Ref CreateLogs}
+  GetFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-get'
+      Handler: MovieApi::MovieApi.Http.Functions::Get
+      Role: !GetAtt GetRole.Arn
+      LoggingConfig: {LogGroup: !Ref GetLogs}
+  ReplaceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-replace'
+      Handler: MovieApi::MovieApi.Http.Functions::Replace
+      Role: !GetAtt ReplaceRole.Arn
+      LoggingConfig: {LogGroup: !Ref ReplaceLogs}
+  DeleteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-delete'
+      Handler: MovieApi::MovieApi.Http.Functions::Delete
+      Role: !GetAtt DeleteRole.Arn
+      LoggingConfig: {LogGroup: !Ref DeleteLogs}
+  CharactersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-characters'
+      Handler: MovieApi::MovieApi.Http.Functions::Characters
+      Role: !GetAtt CharactersRole.Arn
+      LoggingConfig: {LogGroup: !Ref CharactersLogs}
+  DirectorsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-directors'
+      Handler: MovieApi::MovieApi.Http.Functions::Directors
+      Role: !GetAtt DirectorsRole.Arn
+      LoggingConfig: {LogGroup: !Ref DirectorsLogs}
+  LiveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-live'
+      Handler: MovieApi::MovieApi.Http.Functions::Live
+      Role: !GetAtt LiveRole.Arn
+      LoggingConfig: {LogGroup: !Ref LiveLogs}
+      Timeout: 3
+  ReadyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ready'
+      Handler: MovieApi::MovieApi.Http.Functions::Ready
+      Role: !GetAtt ReadyRole.Arn
+      LoggingConfig: {LogGroup: !Ref ReadyLogs}
+      Timeout: 3
+
+  ListRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-list-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ListLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !GetAtt MoviesTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ['CATALOG', 'GENRE#*']
+                  'Null': {dynamodb:LeadingKeys: 'false'}
+  CreateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-create-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt CreateLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: 'dynamodb:BatchGetItem', Resource: !GetAtt MoviesTable.Arn}
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt MoviesTable.Arn
+                Condition:
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: TransactWriteItems
+  GetRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-get-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt GetLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: 'dynamodb:GetItem', Resource: !GetAtt MoviesTable.Arn}
+  ReplaceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-replace-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ReplaceLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: ['dynamodb:GetItem', 'dynamodb:BatchGetItem'], Resource: !GetAtt MoviesTable.Arn}
+              - Effect: Allow
+                Action: ['dynamodb:PutItem', 'dynamodb:DeleteItem']
+                Resource: !GetAtt MoviesTable.Arn
+                Condition:
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: TransactWriteItems
+  DeleteRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-delete-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt DeleteLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: 'dynamodb:GetItem', Resource: !GetAtt MoviesTable.Arn}
+              - Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt MoviesTable.Arn
+                Condition:
+                  ForAnyValue:StringEquals:
+                    dynamodb:EnclosingOperation: TransactWriteItems
+  CharactersRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-characters-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt CharactersLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: 'dynamodb:GetItem', Resource: !GetAtt MoviesTable.Arn}
+  DirectorsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-directors-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt DirectorsLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - {Effect: Allow, Action: 'dynamodb:GetItem', Resource: !GetAtt MoviesTable.Arn}
+  LiveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-live-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt LiveLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+  ReadyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ready-runtime'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Action: 'sts:AssumeRole', Principal: {Service: lambda.amazonaws.com}}]
+      Policies:
+        - PolicyName: operation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: ['logs:CreateLogStream', 'logs:PutLogEvents'], Resource: !GetAtt ReadyLogs.Arn}
+              - {Effect: Allow, Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'], Resource: '*'}
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt MoviesTable.Arn
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys: HEALTH
+                  'Null': {dynamodb:LeadingKeys: 'false'}
+
+  ListInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ListFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies
+  CreateInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CreateFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/POST/movies
+  GetInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GetFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies/*
+  ReplaceInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReplaceFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/PUT/movies/*
+  DeleteInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DeleteFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/DELETE/movies/*
+  CharactersInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CharactersFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies/*/characters
+  DirectorsInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DirectorsFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies/*/directors
+  LiveInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref LiveFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/health/live
+  ReadyInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReadyFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/health/ready
+
+  ReaderInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-reader-invoke'
+      Roles: !If [AttachProdReader, [!Sub '${AWS::StackName}-smoke'], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: execute-api:Invoke
+            Resource:
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies/*
+  WriterInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-writer-invoke'
+      Roles: !If [AttachDevWriter, [!Sub '${AWS::StackName}-smoke'], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: execute-api:Invoke
+            Resource:
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/movies/*
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/POST/movies
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/PUT/movies/*
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/DELETE/movies/*
+  HealthInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-health-invoke'
+      Roles: !If [HasSmokeRole, [!Sub '${AWS::StackName}-smoke'], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: execute-api:Invoke
+            Resource:
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/health/live
+              - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MovieRestApi}/${Stage}/GET/health/ready
+
+  ListLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-list'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  CreateLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-create'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  GetLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-get'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  ReplaceLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-replace'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  DeleteLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-delete'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  CharactersLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-characters'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  DirectorsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-directors'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  LiveLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-live'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  ReadyLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ready'
+      RetentionInDays: !If [IsProduction, 90, 14]
+  GatewayAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${AWS::StackName}-access'
+      RetentionInDays: !If [IsProduction, 90, 14]
+
+  GatewayThrottleMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GatewayAccessLogs
+      FilterPattern: '{ ($.responseType = "THROTTLED") || ($.responseType = "QUOTA_EXCEEDED") }'
+      MetricTransformations:
+        - MetricName: GatewayThrottles
+          MetricNamespace: !Sub 'MovieApi/${AWS::StackName}'
+          MetricValue: '1'
+          Unit: Count
+
+  GatewayFailures:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-gateway-5xx'
+      AlarmDescription: Check gateway access logs for failing routes, then inspect the associated Lambda logs and traces.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - {Name: ApiName, Value: !Ref AWS::StackName}
+        - {Name: Stage, Value: !Ref Stage}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  GatewayThrottling:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-gateway-throttles'
+      AlarmDescription: Review traffic and caller backoff before changing stage or account throttles.
+      Namespace: !Sub 'MovieApi/${AWS::StackName}'
+      MetricName: GatewayThrottles
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  RuntimeFailures:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-lambda-errors'
+      AlarmDescription: Check the dashboard to identify the failing Lambda; application-handled HTTP errors may not appear here.
+      Metrics:
+        - {Id: total, Expression: 'SUM(METRICS())', ReturnData: true}
+        - {Id: list, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref ListFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: create, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref CreateFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: get, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref GetFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: replace, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref ReplaceFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: delete, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref DeleteFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: characters, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref CharactersFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: directors, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref DirectorsFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: live, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref LiveFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: ready, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Ref ReadyFunction}]}, Period: 300, Stat: Sum}}
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  RuntimeThrottling:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-lambda-throttles'
+      AlarmDescription: Check reserved concurrency and execution duration for the affected Lambda before increasing capacity.
+      Metrics:
+        - {Id: total, Expression: 'SUM(METRICS())', ReturnData: true}
+        - {Id: list, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref ListFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: create, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref CreateFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: get, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref GetFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: replace, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref ReplaceFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: delete, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref DeleteFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: characters, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref CharactersFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: directors, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref DirectorsFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: live, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref LiveFunction}]}, Period: 300, Stat: Sum}}
+        - {Id: ready, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Throttles, Dimensions: [{Name: FunctionName, Value: !Ref ReadyFunction}]}, Period: 300, Stat: Sum}}
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  RuntimeDuration:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-lambda-duration'
+      AlarmDescription: p95 on any function is at least 75% of its timeout; inspect cold starts, storage latency and retries.
+      Metrics:
+        - Id: peak
+          Expression: MAX([list/8000,create/8000,get/8000,replace/8000,delete/8000,characters/8000,directors/8000,live/3000,ready/3000])
+          ReturnData: true
+        - {Id: list, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref ListFunction}]}, Period: 300, Stat: p95}}
+        - {Id: create, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref CreateFunction}]}, Period: 300, Stat: p95}}
+        - {Id: get, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref GetFunction}]}, Period: 300, Stat: p95}}
+        - {Id: replace, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref ReplaceFunction}]}, Period: 300, Stat: p95}}
+        - {Id: delete, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref DeleteFunction}]}, Period: 300, Stat: p95}}
+        - {Id: characters, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref CharactersFunction}]}, Period: 300, Stat: p95}}
+        - {Id: directors, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref DirectorsFunction}]}, Period: 300, Stat: p95}}
+        - {Id: live, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref LiveFunction}]}, Period: 300, Stat: p95}}
+        - {Id: ready, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/Lambda, MetricName: Duration, Dimensions: [{Name: FunctionName, Value: !Ref ReadyFunction}]}, Period: 300, Stat: p95}}
+      EvaluationPeriods: 2
+      Threshold: 0.75
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  TableThrottling:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-dynamodb-throttles'
+      AlarmDescription: Review consumed capacity, on-demand caps and hot partition or account-level throttle reasons.
+      Metrics:
+        - {Id: total, Expression: 'SUM(METRICS())', ReturnData: true}
+        - {Id: reads, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/DynamoDB, MetricName: ReadThrottleEvents, Dimensions: [{Name: TableName, Value: !Ref MoviesTable}]}, Period: 300, Stat: Sum}}
+        - {Id: writes, ReturnData: false, MetricStat: {Metric: {Namespace: AWS/DynamoDB, MetricName: WriteThrottleEvents, Dimensions: [{Name: TableName, Value: !Ref MoviesTable}]}, Period: 300, Stat: Sum}}
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  TableConflicts:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-dynamodb-transaction-conflicts'
+      AlarmDescription: Investigate overlapping writes to popular aggregates and shared keys; not the HTTP 412 stale tag count.
+      Namespace: AWS/DynamoDB
+      MetricName: TransactionConflict
+      Dimensions:
+        - {Name: TableName, Value: !Ref MoviesTable}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-operations'
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{
+            "title":"API traffic and errors","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[
+              ["AWS/ApiGateway","Count","ApiName","${AWS::StackName}","Stage","${Stage}",{"stat":"SampleCount"}],
+              [".","4XXError",".",".",".","."],
+              [".","5XXError",".",".",".","."],
+              ["MovieApi/${AWS::StackName}","GatewayThrottles"]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{
+            "title":"API and integration p95 latency","region":"${AWS::Region}","stat":"p95","period":300,"metrics":[
+              ["AWS/ApiGateway","Latency","ApiName","${AWS::StackName}","Stage","${Stage}"],
+              [".","IntegrationLatency",".",".",".","."]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{
+            "title":"Lambda errors and throttles per operation","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[
+              ["AWS/Lambda","Errors","FunctionName","${ListFunction}"], [".",".",".","${CreateFunction}"],
+              [".",".",".","${GetFunction}"], [".",".",".","${ReplaceFunction}"], [".",".",".","${DeleteFunction}"],
+              [".",".",".","${CharactersFunction}"], [".",".",".","${DirectorsFunction}"], [".",".",".","${LiveFunction}"], [".",".",".","${ReadyFunction}"],
+              [".","Throttles",".","${ListFunction}"], [".",".",".","${CreateFunction}"],
+              [".",".",".","${GetFunction}"], [".",".",".","${ReplaceFunction}"], [".",".",".","${DeleteFunction}"],
+              [".",".",".","${CharactersFunction}"], [".",".",".","${DirectorsFunction}"], [".",".",".","${LiveFunction}"], [".",".",".","${ReadyFunction}"]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{
+            "title":"Lambda p95 duration by operation","region":"${AWS::Region}","stat":"p95","period":300,"metrics":[
+              ["AWS/Lambda","Duration","FunctionName","${ListFunction}"], [".",".",".","${CreateFunction}"],
+              [".",".",".","${GetFunction}"], [".",".",".","${ReplaceFunction}"], [".",".",".","${DeleteFunction}"],
+              [".",".",".","${CharactersFunction}"], [".",".",".","${DirectorsFunction}"], [".",".",".","${LiveFunction}"], [".",".",".","${ReadyFunction}"]]}},
+          {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{
+            "title":"DynamoDB consumed units per minute","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[
+              ["AWS/DynamoDB","ConsumedReadCapacityUnits","TableName","${MoviesTable}"],
+              [".","ConsumedWriteCapacityUnits",".","."]]}},
+          {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{
+            "title":"DynamoDB contention and throttling","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[
+              ["AWS/DynamoDB","TransactionConflict","TableName","${MoviesTable}"],
+              [".","ReadThrottleEvents",".","."], [".","WriteThrottleEvents",".","."],
+              [".","ReadMaxOnDemandThroughputThrottleEvents",".","."], [".","WriteMaxOnDemandThroughputThrottleEvents",".","."]]}}
+        ]}
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL of this authenticated stage.
+    Value: !Sub 'https://${MovieRestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}'
+  ApiId:
+    Value: !Ref MovieRestApi
+  TableName:
+    Value: !Ref MoviesTable
+  ReaderInvokePolicyArn:
+    Value: !Ref ReaderInvokePolicy
+  WriterInvokePolicyArn:
+    Value: !Ref WriterInvokePolicy
+  HealthInvokePolicyArn:
+    Value: !Ref HealthInvokePolicy
+  DashboardName:
+    Value: !Ref OperationsDashboard
