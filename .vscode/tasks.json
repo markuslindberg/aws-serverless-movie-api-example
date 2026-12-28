@@ -1,41 +1,29 @@
 {
-    "version": "2.0.0",
-    "tasks": [
-        {
-            "label": "build",
-            "command": "dotnet",
-            "type": "process",
-            "args": [
-                "build",
-                "${workspaceFolder}/test/MovieApi.Tests/MovieApi.Tests.csproj",
-                "/property:GenerateFullPaths=true",
-                "/consoleloggerparameters:NoSummary"
-            ],
-            "problemMatcher": "$msCompile"
-        },
-        {
-            "label": "publish",
-            "command": "dotnet",
-            "type": "process",
-            "args": [
-                "publish",
-                "${workspaceFolder}/test/MovieApi.Tests/MovieApi.Tests.csproj",
-                "/property:GenerateFullPaths=true",
-                "/consoleloggerparameters:NoSummary"
-            ],
-            "problemMatcher": "$msCompile"
-        },
-        {
-            "label": "watch",
-            "command": "dotnet",
-            "type": "process",
-            "args": [
-                "watch",
-                "run",
-                "--project",
-                "${workspaceFolder}/test/MovieApi.Tests/MovieApi.Tests.csproj"
-            ],
-            "problemMatcher": "$msCompile"
-        }
-    ]
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build Movies API",
+      "type": "process",
+      "command": "dotnet",
+      "args": ["build", "MovieApi.sln", "-p:GenerateFullPaths=true"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Test Movies API (fast)",
+      "type": "process",
+      "command": "dotnet",
+      "args": ["test", "MovieApi.sln", "--filter", "Category!=Integration"],
+      "group": "test",
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Test Movies API (DynamoDB Local)",
+      "type": "process",
+      "command": "dotnet",
+      "args": ["test", "MovieApi.sln", "--filter", "Category=Integration&Workload!=Benchmark"],
+      "group": "test",
+      "problemMatcher": "$msCompile"
+    }
+  ]
 }
