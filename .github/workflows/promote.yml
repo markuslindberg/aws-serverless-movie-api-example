@@ -82,7 +82,7 @@ jobs:
           digest=$(python3 scripts/release/package.py verify candidate/release.zip verified \
             --commit "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY")
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          printf 'Verified source `%s`; package `sha256:%s`.\n' "$SOURCE_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf "Verified source \`%s\`; package \`sha256:%s\`.\n" "$SOURCE_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   dev:
     needs: verify

@@ -51,7 +51,8 @@ jobs:
         run: |
           dotnet format MovieApi.sln --no-restore --verify-no-changes
           dotnet build MovieApi.sln -c Release --no-restore
-      - name: Unit, contract and disposable DynamoDB integration tests
+      - id: tests
+        name: Unit, contract and disposable DynamoDB integration tests
         env:
           AWS_EC2_METADATA_DISABLED: 'true'
         run: |
@@ -60,10 +61,10 @@ jobs:
             --filter 'Workload!=Benchmark' --logger 'trx;LogFileName=tests.trx' \
             --collect 'XPlat Code Coverage' --results-directory "$PWD/.ci/results"
       - name: Record test and coverage evidence
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         run: python3 scripts/ci/coverage.py .ci/results
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         with:
           name: test-results-${{ github.run_attempt }}
           path: .ci/results/
@@ -126,17 +127,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [csharp, actions]
+        include:
+          - language: csharp
+            build-mode: manual
+          - language: actions
+            build-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.language == 'csharp'
+        with:
+          global-json-file: global.json
+          cache: false
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
-          build-mode: none
+          build-mode: ${{ matrix.build-mode }}
           queries: security-extended
           tools: linked
+      - name: Build C# for CodeQL
+        if: matrix.language == 'csharp'
+        run: |
+          dotnet restore MovieApi.sln --locked-mode
+          dotnet build MovieApi.sln -c Release --no-restore --disable-build-servers
+          dotnet build scripts/ci/inspect-handler.cs -c Release --disable-build-servers
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}
@@ -196,6 +212,6 @@ jobs:
       - name: Record candidate digest
         shell: bash
         run: |
-          printf 'Main commit `%s`, CI run `%s`, attempt `%s`.\n\n' \
+          printf "Main commit \`%s\`, CI run \`%s\`, attempt \`%s\`.\n\n" \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
-          printf 'Package: `%s`\n' "$(sha256sum candidate/release.zip)" >> "$GITHUB_STEP_SUMMARY"
+          printf "Package: \`%s\`\n" "$(sha256sum candidate/release.zip)" >> "$GITHUB_STEP_SUMMARY"
